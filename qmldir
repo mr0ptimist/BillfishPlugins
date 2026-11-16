@@ -1,0 +1,3 @@
+module BillfishBookmarks
+plugin bookmarks
+BookmarkPanel 1.0 Panel.qml

@@ -1,0 +1,9 @@
+QT += core gui widgets qml quick quickwidgets
+TEMPLATE = lib
+CONFIG += plugin c++17 release
+CONFIG -= debug
+TARGET = bookmarks
+SOURCES += $$PWD/bookmarks.cpp
+contains(CONFIG, diagnostics): SOURCES += $$PWD/probe.cpp
+DESTDIR = $$OUT_PWD
+QMAKE_CXXFLAGS += /utf-8
