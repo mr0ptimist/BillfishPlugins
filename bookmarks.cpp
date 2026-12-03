@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include <windows.h>
+#include <cmath>
 #include <QtWidgets>
 #include <QtQml>
 #include <QQuickWidget>
@@ -98,56 +99,200 @@ static bool readAsset(const QString &library, qint64 id, Asset &asset)
 
 class TimelineMarks : public QWidget
 {
+    Q_OBJECT
 public:
-    explicit TimelineMarks(QSlider *slider) : QWidget(slider), m_slider(slider)
+    TimelineMarks(QSlider *slider, QObject *player, std::function<bool()> currentVideo)
+        : QWidget(slider), m_slider(slider), m_player(player), m_currentVideo(std::move(currentVideo))
     {
         setObjectName("BillfishTimelineMarks");
         setAttribute(Qt::WA_NoSystemBackground);
         setAttribute(Qt::WA_TranslucentBackground);
         setCursor(Qt::PointingHandCursor);
         slider->installEventFilter(this);
+        m_seekTimer.setSingleShot(true);
+        m_seekTimer.setInterval(33);
+        connect(&m_seekTimer, &QTimer::timeout, this, [this] {
+            if (m_dragging && m_previewTime != m_lastSeek) seek(m_previewTime);
+        });
     }
+    ~TimelineMarks() override { finishGesture(true); }
     void setMarks(const QVariantList &marks, qint64 duration)
     {
-        m_marks = marks; m_duration = duration;
-        updateGeometryAndMask();
+        finishGesture(true);
+        m_marks = marks;
+        if (m_duration != duration) { m_duration = m_span = duration; m_start = 0; }
+        updateOverlay();
     }
-    std::function<void(QString)> activated;
+    void setPosition(qint64 position)
+    {
+        if (position == m_position) return;
+        m_position = position;
+        if (zoomed()) update();
+    }
+signals:
+    void activated(QString id);
+    void moved(QString id, qint64 time);
 protected:
     bool eventFilter(QObject *, QEvent *event) override
     {
-        if (event->type() == QEvent::Resize || event->type() == QEvent::Show || event->type() == QEvent::StyleChange) updateGeometryAndMask();
+        if (event->type() == QEvent::Wheel) {
+            wheelEvent(static_cast<QWheelEvent *>(event));
+            return event->isAccepted();
+        }
+        if (event->type() == QEvent::Resize || event->type() == QEvent::Show || event->type() == QEvent::StyleChange)
+            updateGeometryAndMask();
         return false;
+    }
+    void wheelEvent(QWheelEvent *event) override
+    {
+        if (m_duration <= 0) { event->ignore(); return; }
+        event->accept();
+        if (m_pressed) return;
+        const int x = qRound(event->position().x());
+        const int delta = event->angleDelta().y();
+        const double steps = delta ? delta / 120.0 : event->pixelDelta().y() / 60.0;
+        if (!steps) return;
+        const qint64 span = qRound64(qBound(double(qMin<qint64>(1000, m_duration)),
+                                            m_span * std::exp2(-steps), double(m_duration)));
+        if (span == m_span) return;
+        const auto mark = closest(x);
+        const qint64 anchor = mark.isEmpty() ? timeAt(x) : mark.value("timeMs").toLongLong();
+        m_start = qBound<qint64>(0, anchor - qRound64(fractionAt(x) * span), m_duration - span);
+        m_span = span;
+        updateOverlay();
+        QToolTip::showText(event->globalPosition().toPoint(), clockText(m_start) + " – " + clockText(m_start + m_span), m_slider);
     }
     void paintEvent(QPaintEvent *) override
     {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
+        if (zoomed()) {
+            painter.fillRect(rect(), QColor("#292929"));
+            const auto axis = track();
+            const int y = height() / 2;
+            painter.setPen(QPen(QColor("#858585"), 3, Qt::SolidLine, Qt::RoundCap));
+            painter.drawLine(axis.p1().x(), y, axis.p2().x(), y);
+            const qint64 time = m_dragging ? m_previewTime : m_position;
+            if (inView(time)) {
+                const int x = point(time);
+                painter.setPen(QPen(QColor("#80aeff"), 3));
+                painter.drawLine(axis.p1().x(), y, x, y);
+                painter.setBrush(Qt::white);
+                painter.setPen(Qt::NoPen);
+                painter.drawEllipse(QPoint(x,y), 4, 4);
+            }
+        }
         painter.setPen(QPen(QColor("#ffce70"), 2));
         painter.setBrush(QColor("#ffce70"));
-        for (const auto &mark : m_marks) {
-            const int x = point(mark.toMap().value("timeMs").toLongLong());
+        for (const auto &value : m_marks) {
+            const qint64 time = markTime(value.toMap());
+            if (!inView(time)) continue;
+            const int x = point(time);
             painter.drawLine(x, 5, x, height() - 2);
             painter.drawPolygon(QPolygon({QPoint(x - 4, 1), QPoint(x + 4, 1), QPoint(x, 7)}));
         }
     }
     void mousePressEvent(QMouseEvent *event) override
     {
-        if (event->button() == Qt::LeftButton && activated) activated(closest(event->pos().x()).value("id").toString());
+        if (event->button() != Qt::LeftButton || !canSeek()) return;
+        m_pressX = event->pos().x();
+        const auto mark = closest(m_pressX);
+        m_pressedId = mark.value("id").toString();
+        if (m_pressedId.isEmpty() && !zoomed()) return;
+        m_pressed = true;
+        m_pressTime = m_previewTime = m_pressedId.isEmpty() ? timeAt(m_pressX) : mark.value("timeMs").toLongLong();
+        m_grabOffset = m_pressedId.isEmpty() ? 0 : m_pressX - point(m_pressTime);
         event->accept();
+    }
+    void mouseMoveEvent(QMouseEvent *event) override
+    {
+        if (m_pressed && (event->buttons() & Qt::LeftButton)) updateDrag(event->pos().x());
+    }
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (event->button() != Qt::LeftButton || !m_pressed) return;
+        updateDrag(event->pos().x());
+        if (!m_pressed) return;
+        const QString id = m_pressedId;
+        const qint64 time = m_previewTime;
+        const bool dragged = m_dragging;
+        finishGesture(false);
+        updateGeometryAndMask();
+        event->accept();
+        if (!dragged && id.isEmpty()) seek(time);
+        else if (!dragged) emit activated(id);
+        else if (!id.isEmpty() && time != m_pressTime) emit moved(id, time);
     }
     bool event(QEvent *event) override
     {
+        if ((event->type() == QEvent::UngrabMouse || event->type() == QEvent::Hide) && m_pressed) {
+            finishGesture(true);
+            updateGeometryAndMask();
+        }
         if (event->type() == QEvent::ToolTip) {
+            if (m_pressed) return true;
             auto *help = static_cast<QHelpEvent *>(event);
             const auto mark = closest(help->pos().x());
-            QToolTip::showText(help->globalPos(), mark.value("timeText").toString() + "  " + mark.value("note").toString(), this);
+            const QString text = mark.isEmpty() ? clockText(timeAt(help->pos().x()))
+                                                : mark.value("timeText").toString() + "  " + mark.value("note").toString();
+            QToolTip::showText(help->globalPos(), text, this);
             return true;
         }
         return QWidget::event(event);
     }
 private:
-    int point(qint64 ms) const
+    bool zoomed() const { return m_span < m_duration; }
+    bool inView(qint64 time) const { return time >= m_start && time <= m_start + m_span; }
+    bool canSeek() const { return m_player && m_currentVideo(); }
+    void seek(qlonglong time)
+    {
+        if (canSeek() && QMetaObject::invokeMethod(m_player, "setPosition", Qt::DirectConnection, Q_ARG(qlonglong, time))) {
+            m_lastSeek = time;
+            setPosition(time);
+        }
+    }
+    void finishGesture(bool cancel)
+    {
+        m_seekTimer.stop();
+        const bool dragged = m_dragging;
+        m_dragging = m_pressed = false;
+        m_pressedId.clear();
+        if (!dragged) return;
+        if (canSeek()) {
+            if (cancel) seek(m_beforeDrag);
+            else if (m_lastSeek != m_previewTime) seek(m_previewTime);
+            if (m_resume) QMetaObject::invokeMethod(m_player, "play", Qt::DirectConnection);
+        }
+        QToolTip::hideText();
+        setCursor(Qt::PointingHandCursor);
+    }
+    void updateDrag(int x)
+    {
+        if (!canSeek()) { finishGesture(true); return; }
+        if (!m_dragging) {
+            if (qAbs(x - m_pressX) < QApplication::startDragDistance()) return;
+            const int state = playerState(m_player);
+            if (state != 1 && state != 2) { finishGesture(true); return; }
+            m_beforeDrag = playerNumber(m_player, "getPositionMs");
+            m_resume = state == 1;
+            if (m_resume && !QMetaObject::invokeMethod(m_player, "pause", Qt::DirectConnection)) { finishGesture(true); return; }
+            m_dragging = true;
+            m_lastSeek = -1;
+            setCursor(Qt::ClosedHandCursor);
+        }
+        m_previewTime = x == m_pressX ? m_pressTime : timeAt(x - m_grabOffset);
+        if (!m_seekTimer.isActive() && m_lastSeek != m_previewTime) {
+            seek(m_previewTime);
+            m_seekTimer.start();
+        }
+        updateGeometryAndMask();
+        QToolTip::showText(mapToGlobal(QPoint(point(m_previewTime), 0)), clockText(m_previewTime), this);
+    }
+    qint64 markTime(const QVariantMap &mark) const
+    {
+        return m_dragging && mark.value("id").toString() == m_pressedId ? m_previewTime : mark.value("timeMs").toLongLong();
+    }
+    QLine track() const
     {
         QStyleOptionSlider option;
         option.initFrom(m_slider);
@@ -159,32 +304,62 @@ private:
         option.upsideDown = m_slider->invertedAppearance() != (m_slider->layoutDirection() == Qt::RightToLeft);
         const QRect groove = m_slider->style()->subControlRect(QStyle::CC_Slider, &option, QStyle::SC_SliderGroove, m_slider);
         const QRect handle = m_slider->style()->subControlRect(QStyle::CC_Slider, &option, QStyle::SC_SliderHandle, m_slider);
-        double fraction = m_duration > 0 ? qBound(0.0, double(ms) / m_duration, 1.0) : 0;
-        if (option.upsideDown) fraction = 1 - fraction;
-        return groove.left() + handle.width() / 2 + qRound(fraction * qMax(0, groove.width() - handle.width()));
+        const int left = groove.left() + handle.width() / 2;
+        const int right = left + qMax(0, groove.width() - handle.width());
+        return option.upsideDown ? QLine(right, 0, left, 0) : QLine(left, 0, right, 0);
     }
+    int point(qint64 time) const
+    {
+        const auto axis = track();
+        return axis.x1() + (m_span ? qRound(double(time - m_start) / m_span * axis.dx()) : 0);
+    }
+    double fractionAt(int x) const
+    {
+        const auto axis = track();
+        return axis.dx() ? qBound(0.0, double(x - axis.x1()) / axis.dx(), 1.0) : 0;
+    }
+    qint64 timeAt(int x) const { return m_start + qRound64(fractionAt(x) * m_span); }
     QVariantMap closest(int x) const
     {
         QVariantMap result;
-        int distance = INT_MAX;
+        int distance = 6;
         for (const auto &value : m_marks) {
             const auto mark = value.toMap();
-            const int delta = qAbs(point(mark.value("timeMs").toLongLong()) - x);
+            const auto time = markTime(mark);
+            if (!inView(time)) continue;
+            const int delta = qAbs(point(time) - x);
             if (delta < distance) { result = mark; distance = delta; }
         }
         return result;
     }
+    void updateOverlay()
+    {
+        updateGeometryAndMask();
+        setVisible(zoomed() || !m_marks.isEmpty());
+        if (isVisible()) raise();
+    }
     void updateGeometryAndMask()
     {
         setGeometry(m_slider->rect());
-        QRegion region;
-        for (const auto &value : m_marks) region += QRect(point(value.toMap().value("timeMs").toLongLong()) - 5, 0, 11, height());
-        if (region.isEmpty()) { hide(); return; }
-        setMask(region); show(); raise(); update();
+        if (zoomed()) clearMask();
+        else {
+            QRegion region;
+            for (const auto &value : m_marks) region += QRect(point(markTime(value.toMap())) - 5, 0, 11, height());
+            setMask(region);
+        }
+        update();
     }
     QSlider *m_slider;
     QVariantList m_marks;
-    qint64 m_duration = 0;
+    QPointer<QObject> m_player;
+    std::function<bool()> m_currentVideo;
+    QTimer m_seekTimer;
+    qint64 m_duration = 0, m_start = 0, m_span = 0, m_position = 0;
+    qint64 m_beforeDrag = 0, m_lastSeek = -1;
+    QString m_pressedId;
+    qint64 m_pressTime = 0, m_previewTime = 0;
+    int m_pressX = 0, m_grabOffset = 0;
+    bool m_pressed = false, m_dragging = false, m_resume = false;
 };
 
 class BookmarkBridge : public QObject
@@ -224,7 +399,7 @@ public:
         if (!m_ready) return;
         const qint64 time = qBound<qint64>(0, playerNumber(m_player, "getPositionMs"), m_asset.duration);
         mutate([&](QJsonArray &marks) {
-            for (const auto &mark : marks) if (qAbs(qint64(mark.toObject()["timeMs"].toDouble()) - time) < 100) { setError("附近已有收藏"); return false; }
+            if (!timeAvailable(marks, time, {})) return false;
             marks.append(QJsonObject{{"id", QUuid::createUuid().toString(QUuid::WithoutBraces)}, {"timeMs", double(time)}, {"note", note.trimmed().left(1000)}});
             return true;
         });
@@ -269,6 +444,34 @@ signals:
     void errorChanged();
 private:
     void setError(const QString &value) { if (m_error != value) { m_error = value; emit errorChanged(); } }
+    bool timeAvailable(const QJsonArray &marks, qint64 time, const QString &exceptId)
+    {
+        for (const auto &value : marks) {
+            const auto mark = value.toObject();
+            if (mark["id"].toString() != exceptId && qAbs(qint64(mark["timeMs"].toDouble()) - time) < 100) {
+                setError("附近已有收藏"); return false;
+            }
+        }
+        return true;
+    }
+    void moveMark(const QString &id, qint64 time)
+    {
+        const auto library = m_library;
+        const auto file = m_id;
+        refresh();
+        if (!m_fileData || !m_ready || m_id != file || m_library != library || time < 0 || time > m_asset.duration) return;
+        mutate([&](QJsonArray &marks) {
+            if (!timeAvailable(marks, time, id)) return false;
+            for (int i = 0; i < marks.size(); ++i) {
+                auto mark = marks[i].toObject();
+                if (mark["id"].toString() != id) continue;
+                mark["timeMs"] = double(time);
+                marks[i] = mark;
+                return true;
+            }
+            return false;
+        });
+    }
     bool loadDocument(QJsonObject &document)
     {
         QFile file(storePath());
@@ -353,7 +556,8 @@ private:
         settings.setIniCodec("UTF-8");
         const QString library = QDir::cleanPath(QDir::fromNativeSeparators(settings.value("LoadDefaultLibType/LastLoadLibPath").toString()));
         const QString name = m_fileData->property("name").toString();
-        if (id != m_id || library != m_library || name != m_name) {
+        const bool changedVideo = id != m_id || library != m_library || name != m_name;
+        if (changedVideo) {
             m_id = id; m_library = library; m_name = name;
             m_validAsset = id > 0 && readAsset(library, id, m_asset) && (name == m_asset.name || name == QFileInfo(m_asset.name).completeBaseName());
             setError(m_validAsset ? QString() : "无法确认当前本地视频");
@@ -383,14 +587,19 @@ private:
             }
             break;
         }
+        const bool changedPlayer = m_player != player;
         m_player = player;
         const bool ready = player && slider && (playerState(player) == 1 || playerState(player) == 2);
         if (m_ready != ready) { m_ready = ready; emit contextChanged(); }
-        if (slider != m_slider) {
+        if (slider != m_slider || changedPlayer || changedVideo) {
             delete m_overlay; m_overlay = nullptr; m_slider = slider;
             if (slider) {
-                m_overlay = new TimelineMarks(slider);
-                m_overlay->activated = [this](const QString &id) { seekMark(id); };
+                QPointer<QWidget> preview = details;
+                m_overlay = new TimelineMarks(slider, player, [this, preview, id, library] {
+                    return m_fileData && m_library == library && preview && previewFileId(preview) == id && selectedFileId(m_fileData) == id;
+                });
+                connect(m_overlay, &TimelineMarks::activated, this, &BookmarkBridge::seekMark);
+                connect(m_overlay, &TimelineMarks::moved, this, &BookmarkBridge::moveMark);
                 m_overlay->setMarks(m_marks, m_asset.duration);
             }
         }
@@ -408,6 +617,7 @@ private:
             });
         }
         const qint64 position = playerNumber(player, "getPositionMs");
+        if (m_overlay) m_overlay->setPosition(position);
         if (position != m_position) { m_position = position; emit positionChanged(); }
     }
     QPointer<QObject> m_fileData, m_player;
