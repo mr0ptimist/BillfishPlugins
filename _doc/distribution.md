@@ -8,7 +8,7 @@
 2. 下载 Release 附件 `BillfishBookmarks-版本-win-x64.zip`，解压到一个可写、长期保留的目录。GitHub 自动生成的 Source code ZIP 不含编译好的插件。
 3. 关闭 Billfish；右键 `Install.cmd` → 以管理员身份运行。
 4. 也可在 PowerShell 7 中执行 `pwsh -NoProfile -File .\install.ps1`。自定义安装位置可追加 `-InstallPath 'D:/Apps/Billfish'`。
-5. 正常启动 Billfish，双击本地视频，使用右侧“精彩时刻”。
+5. 启动 Billfish，双击本地视频，在右侧“精彩时刻”收藏当前时刻。按住进度条上的金色标记左右拖动可暂停预览，松开即保存。需要微调时，将鼠标放在标记上，向上滚动放大，向下滚动缩小。
 
 安装器自动验证版本、备份、生成资源补丁、安装并校验。Release 包提供 Install.cmd / Uninstall.cmd 入口；没有独立安装 EXE，也不会自动安装 PowerShell。无需 Python、Visual Studio 或 Qt SDK。
 
