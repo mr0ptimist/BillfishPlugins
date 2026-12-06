@@ -140,14 +140,18 @@ public:
         setAttribute(Qt::WA_NoSystemBackground);
         setAttribute(Qt::WA_TranslucentBackground);
         setCursor(Qt::PointingHandCursor);
-        slider->installEventFilter(this);
+        qApp->installEventFilter(this);
         m_seekTimer.setSingleShot(true);
         m_seekTimer.setInterval(33);
         connect(&m_seekTimer, &QTimer::timeout, this, [this] {
             if (m_dragging && m_previewTime != m_lastSeek) seek(m_previewTime);
         });
     }
-    ~TimelineMarks() override { finishGesture(true); }
+    ~TimelineMarks() override
+    {
+        if (qApp) qApp->removeEventFilter(this);
+        finishGesture(true);
+    }
     void setMarks(const QVariantList &marks, qint64 duration)
     {
         finishGesture(true);
@@ -165,8 +169,11 @@ signals:
     void activated(QString id);
     void moved(QString id, qint64 time);
 protected:
-    bool eventFilter(QObject *, QEvent *event) override
+    bool eventFilter(QObject *target, QEvent *event) override
     {
+        if (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease)
+            return handlePlaybackKey(qobject_cast<QWidget *>(target), static_cast<QKeyEvent *>(event));
+        if (target != m_slider) return false;
         if (event->type() == QEvent::Wheel) {
             wheelEvent(static_cast<QWheelEvent *>(event));
             return event->isAccepted();
@@ -180,16 +187,14 @@ protected:
         if (m_duration <= 0) { event->ignore(); return; }
         event->accept();
         if (m_pressed) return;
-        const int x = qRound(event->position().x());
         const int delta = event->angleDelta().y();
         const double steps = delta ? delta / 120.0 : event->pixelDelta().y() / 60.0;
-        if (!steps) return;
-        const qint64 span = qRound64(qBound(double(qMin<qint64>(1000, m_duration)),
+        if (!steps || !canSeek()) return;
+        const qint64 span = qRound64(qBound(double(qMin<qint64>(60000, m_duration)),
                                             m_span * std::exp2(-steps), double(m_duration)));
-        if (span == m_span) return;
-        const auto mark = closest(x);
-        const qint64 anchor = mark.isEmpty() ? timeAt(x) : mark.value("timeMs").toLongLong();
-        m_start = qBound<qint64>(0, anchor - qRound64(fractionAt(x) * span), m_duration - span);
+        m_position = playerNumber(m_player, "getPositionMs");
+        const qint64 offset = track().dx() < 0 ? span - span / 5 : span / 5;
+        m_start = qBound<qint64>(0, m_position - offset, m_duration - span);
         m_span = span;
         updateOverlay();
         QToolTip::showText(event->globalPosition().toPoint(), clockText(m_start) + " – " + clockText(m_start + m_span), m_slider);
@@ -273,6 +278,36 @@ protected:
         return QWidget::event(event);
     }
 private:
+    bool handlePlaybackKey(QWidget *target, QKeyEvent *event)
+    {
+        if (!target || (event->modifiers() & ~Qt::KeypadModifier)) return false;
+        const int key = event->key();
+        const bool fullscreen = key == Qt::Key_Return || key == Qt::Key_Enter;
+        if (!fullscreen && key != Qt::Key_D && key != Qt::Key_F) return false;
+        if (!canSeek() || editingText() || QApplication::activePopupWidget() || QApplication::activeModalWidget()) return false;
+        auto *video = qobject_cast<QWidget *>(m_player->parent());
+        if (!video || !video->isVisible()) return false;
+        QWidget *window = target->window();
+        if (window != video->window() && window != m_slider->window()) {
+            QWidget *parent = window->parentWidget();
+            while (parent && parent != video) parent = parent->parentWidget();
+            if (!parent) return false;
+        }
+        event->accept();
+        if (event->type() != QEvent::KeyPress || m_pressed) return true;
+        if (fullscreen) {
+            if (event->isAutoRepeat()) return true;
+            QWidget *controls = m_slider;
+            while (controls->parentWidget() && controls->parentWidget() != video) controls = controls->parentWidget();
+            auto *button = controls->findChild<QAbstractButton *>("PreviewControlWidget_full_screen_btn");
+            if (!button) button = controls->findChild<QAbstractButton *>("PreviewControlWidget_exit_full_screen_btn");
+            if (button) button->click();
+        } else {
+            if (playerState(m_player) == 1) QMetaObject::invokeMethod(m_player, "pause", Qt::DirectConnection);
+            if (canSeek()) QMetaObject::invokeMethod(m_player, key == Qt::Key_D ? "frameBackward" : "frameForward", Qt::DirectConnection);
+        }
+        return true;
+    }
     bool zoomed() const { return m_span < m_duration; }
     bool inView(qint64 time) const { return time >= m_start && time <= m_start + m_span; }
     bool canSeek() const { return m_player && m_currentVideo(); }
@@ -615,6 +650,7 @@ private:
                 if (qAbs(duration - m_asset.duration) > 250 || duration <= 0) continue;
                 player = candidate;
                 slider = video->findChild<QSlider *>("PreviewControlWidget_m_pVideoSlider");
+                if (!slider && player == m_player && !changedVideo) slider = m_slider; // 全屏时宿主把控制条移到独立窗口。
                 break;
             }
             break;
