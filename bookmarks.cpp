@@ -47,6 +47,38 @@ static qint64 previewFileId(QWidget *details)
     return id;
 }
 
+static bool rotatePreview(QObject *player)
+{
+    auto *video = player ? qobject_cast<QWidget *>(player->parent()) : nullptr;
+    const auto module = GetModuleHandleW(L"preview.dll");
+    if (!video || QByteArray(video->metaObject()->className()) != "PreviewVideoWidget" || !module || !hostCompatible()) return false;
+    auto *fields = reinterpret_cast<char *>(video);
+    QObject *owner = nullptr;
+    memcpy(&owner, fields + 0x48, sizeof(owner));
+    if (owner != player) return false;
+    float angle = 0;
+    memcpy(&angle, fields + 0xb8, sizeof(angle)); // 3.1.5.12 打开视频时设置的方向，也是窗口适配使用的角度。
+    if (!std::isfinite(angle)) return false;
+    angle = std::fmod(angle + 90.f, 360.f);
+    if (angle < 0) angle += 360.f;
+    if (!QMetaObject::invokeMethod(player, "setAngle", Qt::DirectConnection, Q_ARG(float, angle))) return false;
+    memcpy(fields + 0xb8, &angle, sizeof(angle));
+    using FitVideo = void (*)(QWidget *, bool);
+    reinterpret_cast<FitVideo>(reinterpret_cast<quintptr>(module) + 0x6a470)(video, true); // 启用宿主的适应窗口模式并居中。
+    return true;
+}
+
+static bool editingText()
+{
+    QWidget *focus = QApplication::focusWidget();
+    if (qobject_cast<QLineEdit *>(focus) || qobject_cast<QTextEdit *>(focus) || qobject_cast<QPlainTextEdit *>(focus)) return true;
+    if (auto *quick = qobject_cast<QQuickWidget *>(focus)) {
+        auto *item = quick->quickWindow()->activeFocusItem();
+        return item && (item->inherits("QQuickTextInput") || item->inherits("QQuickTextEdit"));
+    }
+    return false;
+}
+
 static qint64 playerNumber(QObject *player, const char *method)
 {
     qlonglong value = 0;
@@ -381,7 +413,7 @@ public:
         connect(&m_timer, &QTimer::timeout, this, &BookmarkBridge::refresh);
         m_timer.start();
     }
-    ~BookmarkBridge() override { delete m_overlay; delete m_shortcut; }
+    ~BookmarkBridge() override { delete m_overlay; delete m_shortcut; delete m_rotateShortcut; }
     QObject *fileData() const { return m_fileData; }
     void setFileData(QObject *data) { m_fileData = data; QTimer::singleShot(0, this, &BookmarkBridge::refresh); }
     bool ready() const { return m_ready; }
@@ -603,17 +635,22 @@ private:
                 m_overlay->setMarks(m_marks, m_asset.duration);
             }
         }
+        if (m_rotateShortcut && (!details || m_rotateShortcut->parent() != details->window())) delete m_rotateShortcut;
+        if (ready && !m_rotateShortcut) {
+            m_rotateShortcut = new QShortcut(QKeySequence("Alt+K"), details->window());
+            m_rotateShortcut->setAutoRepeat(false);
+            connect(m_rotateShortcut, &QShortcut::activated, this, [this] {
+                if (!m_fileData || editingText()) return;
+                refresh();
+                if (m_ready && !rotatePreview(m_player)) setError("无法旋转当前视频");
+            });
+        }
+        if (m_rotateShortcut) m_rotateShortcut->setEnabled(ready);
         if (details && !m_shortcut) {
             m_shortcut = new QShortcut(QKeySequence("Ctrl+B"), details->window());
             m_shortcut->setContext(Qt::WidgetWithChildrenShortcut);
             connect(m_shortcut, &QShortcut::activated, this, [this] {
-                QWidget *focus = QApplication::focusWidget();
-                if (qobject_cast<QLineEdit *>(focus) || qobject_cast<QTextEdit *>(focus) || qobject_cast<QPlainTextEdit *>(focus)) return;
-                if (auto *quick = qobject_cast<QQuickWidget *>(focus)) {
-                    auto *item = quick->quickWindow()->activeFocusItem();
-                    if (item && (item->inherits("QQuickTextInput") || item->inherits("QQuickTextEdit"))) return;
-                }
-                add({});
+                if (!editingText()) add({});
             });
         }
         const qint64 position = playerNumber(player, "getPositionMs");
@@ -623,7 +660,7 @@ private:
     QPointer<QObject> m_fileData, m_player;
     QPointer<QSlider> m_slider;
     QPointer<TimelineMarks> m_overlay;
-    QPointer<QShortcut> m_shortcut;
+    QPointer<QShortcut> m_shortcut, m_rotateShortcut;
     QTimer m_timer;
     qint64 m_id = 0, m_position = 0;
     QString m_library, m_name, m_error;
