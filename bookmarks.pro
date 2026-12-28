@@ -8,4 +8,4 @@ contains(CONFIG, diagnostics): SOURCES += $$PWD/probe.cpp
 DESTDIR = $$OUT_PWD
 QMAKE_CXXFLAGS += /utf-8
 QT += concurrent
-LIBS += mfplat.lib mfreadwrite.lib mfuuid.lib ole32.lib oleaut32.lib windowscodecs.lib
+LIBS += mfplat.lib mfreadwrite.lib mfuuid.lib ole32.lib oleaut32.lib windowscodecs.lib d3d11.lib dcomp.lib user32.lib

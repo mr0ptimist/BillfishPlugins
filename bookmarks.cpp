@@ -1,6 +1,9 @@
 #define NOMINMAX
 #include <windows.h>
 #include <cmath>
+#include <memory>
+#include <d3d11_4.h>
+#include <dcomp.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfmediaengine.h>
@@ -186,6 +189,8 @@ public:
     }
 };
 
+#include "av1surface.h"
+
 class Av1Player : public QWidget
 {
     Q_OBJECT
@@ -193,7 +198,11 @@ class Av1Player : public QWidget
     ComPtr<IMFMediaEngine> engine;
     ComPtr<IWICImagingFactory> imaging;
     ComPtr<IWICBitmap> bitmap;
+    std::unique_ptr<Av1Surface> gpu;
+    QString filePath;
     QTimer ticks;
+    QElapsedTimer pendingFrame;
+    bool frameReceived = false, renderError = false;
     QImage frame;
     QPointer<QWidget> preview, canvas, controls;
     QPointer<QObject> host;
@@ -223,14 +232,30 @@ class Av1Player : public QWidget
         if (geometry() != bounds) setGeometry(bounds);
         if (isHidden()) show();
         if (container->childAt(bounds.center()) != this) raise();
+        if (gpu && !gpu->layout(HWND(winId()), angle)) fallback();
+    }
+
+    void requestFrame()
+    {
+        frameReceived = false;
+        pendingFrame.restart();
+        if (!ticks.isActive()) ticks.start(15);
     }
 
     void readFrame()
     {
         LONGLONG timestamp = 0;
-        if (engine->OnVideoStreamTick(&timestamp) != S_OK) return;
+        const bool available = engine->OnVideoStreamTick(&timestamp) == S_OK;
+        if (available) frameReceived = true;
+        if (paused() && ((!engine->IsSeeking() && frameReceived) || !pendingFrame.isValid() ||
+                         pendingFrame.elapsed() > 1500)) ticks.stop();
+        if (!available) return;
         DWORD w = 0, h = 0;
         if (FAILED(engine->GetNativeVideoSize(&w, &h)) || !w || !h || !width() || height() <= 0) return;
+        if (gpu) {
+            if (!gpu->present(engine.Get(), HWND(winId()), QSize(w, h), angle)) fallback();
+            return;
+        }
         QSize target = this->size();
         if (angle % 180) target.transpose();
         const QSize size = QSize(int(w), int(h)).scaled(target, Qt::KeepAspectRatio);
@@ -265,27 +290,64 @@ public:
         if (restoreCanvasUpdates && canvas) canvas->setUpdatesEnabled(false);
         if (engine) engine->Shutdown();
     }
-    bool start(const QString &path)
+private:
+    bool openEngine(bool hardware)
     {
         ComPtr<IMFMediaEngineClassFactory> factory;
         ComPtr<IMFAttributes> options;
         auto notify = Microsoft::WRL::Make<MediaNotify>();
         if (!runtime.ready || !notify ||
             FAILED(CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
-            FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&imaging))) ||
-            FAILED(MFCreateAttributes(&options, 2)) ||
+            FAILED(MFCreateAttributes(&options, 3)) ||
             FAILED(options->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, notify.Get())) ||
-            FAILED(options->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM)) ||
-            FAILED(factory->CreateInstance(0, options.Get(), &engine))) return false;
-        const auto nativePath = QDir::toNativeSeparators(path).toStdWString();
+            FAILED(options->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM))) return false;
+        if (hardware) {
+            gpu = std::make_unique<Av1Surface>();
+            if (!gpu->initialize(options.Get())) return false;
+        } else {
+            gpu.reset();
+            if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&imaging)))) return false;
+        }
+        ComPtr<IMFMediaEngine> next;
+        if (FAILED(factory->CreateInstance(0, options.Get(), &next))) return false;
+        const auto nativePath = QDir::toNativeSeparators(filePath).toStdWString();
         BSTR source = SysAllocString(nativePath.c_str());
         if (!source) return false;
-        const HRESULT result = engine->SetSource(source);
+        const HRESULT result = next->SetSource(source);
         SysFreeString(source);
-        if (FAILED(result) || FAILED(engine->Play())) return false;
+        if (FAILED(result)) { next->Shutdown(); return false; }
+        engine = next;
+        return true;
+    }
+
+    void fallback()
+    {
+        const auto old = engine;
+        const double position = old->GetCurrentTime();
+        const bool resume = !paused();
+        if (!openEngine(false)) { ticks.stop(); renderError = true; return; }
+        engine->SetVolume(old->GetVolume());
+        engine->SetLoop(old->GetLoop());
+        engine->SetPlaybackRate(old->GetPlaybackRate());
+        old->Shutdown();
+        if (position > 0) engine->SetCurrentTime(position);
+        if (resume) engine->Play();
+        requestFrame();
+    }
+
+public:
+    bool start(const QString &path)
+    {
+        filePath = path;
+        if (!openEngine(true) && !openEngine(false)) return false;
+        if (FAILED(engine->Play())) {
+            if (!gpu) return false;
+            fallback();
+            if (renderError || FAILED(engine->Play())) return false;
+        }
         connect(&ticks, &QTimer::timeout, this, &Av1Player::readFrame);
         ticks.setTimerType(Qt::PreciseTimer);
-        ticks.start(15);
+        requestFrame();
         if (controls) {
             connect(controls, SIGNAL(signal_PlayPause()), this, SLOT(togglePlay()));
             connect(controls, SIGNAL(signal_seekPlay(int)), this, SLOT(seek(int)));
@@ -312,22 +374,26 @@ public:
         double seconds = engine->GetDuration();
         return std::isfinite(seconds) ? qRound64(seconds * 1000) : 0;
     }
-    bool failed() const
+    bool failed()
     {
         ComPtr<IMFMediaError> error;
-        return SUCCEEDED(engine->GetError(&error)) && error && error->GetErrorCode() != MF_MEDIA_ENGINE_ERR_NOERROR;
+        if (renderError) return true;
+        if (FAILED(engine->GetError(&error)) || !error || error->GetErrorCode() == MF_MEDIA_ENGINE_ERR_NOERROR) return false;
+        if (!gpu) return true;
+        fallback();
+        return renderError;
     }
     bool paused() const { return engine->IsPaused() || engine->IsEnded(); }
-    Q_INVOKABLE void pause() { engine->Pause(); }
-    Q_INVOKABLE void play() { engine->Play(); }
-    Q_INVOKABLE void setPosition(qlonglong ms) { engine->SetCurrentTime(ms / 1000.0); }
+    Q_INVOKABLE void pause() { if (SUCCEEDED(engine->Pause())) ticks.stop(); }
+    Q_INVOKABLE void play() { if (SUCCEEDED(engine->Play())) requestFrame(); }
+    Q_INVOKABLE void setPosition(qlonglong ms) { if (SUCCEEDED(engine->SetCurrentTime(ms / 1000.0))) requestFrame(); }
     void step(bool forward)
     {
         if (!paused()) pause();
         ComPtr<IMFMediaEngineEx> extended;
-        if (SUCCEEDED(engine.As(&extended))) extended->FrameStep(forward);
+        if (SUCCEEDED(engine.As(&extended)) && SUCCEEDED(extended->FrameStep(forward))) requestFrame();
     }
-    void rotate() { angle = (angle + 90) % 360; update(); }
+    void rotate() { angle = (angle + 90) % 360; syncCanvas(); update(); }
     void refreshControls()
     {
         syncCanvas();

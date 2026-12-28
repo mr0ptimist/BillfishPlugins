@@ -189,19 +189,33 @@ static void startAv1Imports(QObject *owner)
     const auto library = settings["library"].toString();
     const auto since = qint64(settings["since"].toDouble());
     if (since <= 0 || !QDir::isAbsolutePath(library) || QFileInfo(library).canonicalFilePath() != library) return;
+    const QString directory = library + "/.bf", database = directory + "/billfish.db";
     auto *timer = new QTimer(owner);
+    timer->setSingleShot(true);
+    auto *changes = new QFileSystemWatcher(timer);
     auto *watcher = new QFutureWatcher<QList<qint64>>(timer);
+    auto schedule = [timer] { if (!timer->isActive()) timer->start(750); };
+    QObject::connect(changes, &QFileSystemWatcher::fileChanged, timer, schedule);
+    QObject::connect(changes, &QFileSystemWatcher::directoryChanged, timer, schedule);
     QObject::connect(owner, &QObject::destroyed, watcher, [watcher] { watcher->waitForFinished(); });
-    QObject::connect(timer, &QTimer::timeout, timer, [=, attempts = QHash<qint64,int>(), last = QDateTime()]() mutable {
-        if (watcher->isRunning()) return;
-        if (!QFile::exists(config)) { timer->stop(); return; }
-        const auto stamp = QFileInfo(library + "/.bf/billfish.db").lastModified();
-        if (!stamp.isValid()) return;
+    QObject::connect(watcher, &QFutureWatcherBase::finished, timer, [=] {
+        if (!watcher->result().isEmpty() && !timer->isActive()) timer->start(5000);
+    });
+    QObject::connect(timer, &QTimer::timeout, timer, [=, attempts = QHash<qint64,int>()]() mutable {
+        if (watcher->isRunning()) { schedule(); return; }
+        QFile current(config);
+        if (!current.open(QIODevice::ReadOnly) || QJsonDocument::fromJson(current.readAll()).object() != settings) {
+            timer->deleteLater();
+            return;
+        }
+        if (!changes->directories().contains(directory)) changes->addPath(directory);
+        for (const auto &path : {database, database + "-wal"}) {
+            if (!changes->files().contains(path) && QFile::exists(path)) changes->addPath(path);
+        }
+        if (!changes->files().contains(database)) timer->start(30000);
         if (watcher->future().resultCount() > 0) {
-            if (last == stamp && watcher->result().isEmpty()) return;
             for (auto id : watcher->result()) ++attempts[id];
         }
-        last = stamp;
         watcher->setFuture(QtConcurrent::run([library, since, attempts] {
             QList<qint64> tried;
             Av1Catalog db(library);
@@ -218,5 +232,5 @@ static void startAv1Imports(QObject *owner)
             return tried;
         }));
     });
-    timer->start(5000);
+    schedule();
 }
