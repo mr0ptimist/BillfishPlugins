@@ -1,6 +1,13 @@
 #define NOMINMAX
 #include <windows.h>
 #include <cmath>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfmediaengine.h>
+#include <mfreadwrite.h>
+#include <wincodec.h>
+#include <wrl.h>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QtWidgets>
 #include <QtQml>
 #include <QQuickWidget>
@@ -86,15 +93,8 @@ static qint64 playerNumber(QObject *player, const char *method)
     return value;
 }
 
-static int playerState(QObject *player)
-{
-    int state = -1;
-    if (player) QMetaObject::invokeMethod(player, "GetPlayerState", Qt::DirectConnection, QGenericReturnArgument("SdkPlayer::State", &state));
-    return state;
-}
-
 struct Asset {
-    QString name, size, md5;
+    QString name, size, md5, source, format;
     qint64 duration = 0;
 };
 
@@ -114,7 +114,13 @@ static bool readAsset(const QString &library, qint64 id, Asset &asset)
         if (db) close(db);
         return false;
     }
-    const QByteArray sql = QString("SELECT f.name,f.file_size,f.md5,v.duration FROM bf_file f JOIN bf_material_video v ON v.file_id=f.id WHERE f.id=%1").arg(id).toUtf8();
+    const QByteArray sql = QString(
+        "WITH RECURSIVE paths(pid,path,depth) AS ("
+        " SELECT pid,name,0 FROM bf_file WHERE id=%1"
+        " UNION ALL SELECT d.pid,d.name||'/'||p.path,p.depth+1 FROM paths p JOIN bf_folder d ON d.id=p.pid"
+        " WHERE p.pid>0 AND p.depth<256)"
+        " SELECT f.name,f.file_size,f.md5,v.duration,v.bf_extend,(SELECT path FROM paths WHERE pid=0)"
+        " FROM bf_file f LEFT JOIN bf_material_video v ON v.file_id=f.id WHERE f.id=%1").arg(id).toUtf8();
     bool ok = false;
     if (prepare(db, sql.constData(), -1, &statement, nullptr) == 0 && step(statement) == 100) {
         const auto name = text(statement, 0), md5 = text(statement, 2);
@@ -122,11 +128,273 @@ static bool readAsset(const QString &library, qint64 id, Asset &asset)
         asset.size = QString::number(number(statement, 1));
         asset.md5 = QString::fromUtf8(md5 ? reinterpret_cast<const char *>(md5) : "");
         asset.duration = number(statement, 3);
-        ok = !asset.name.isEmpty() && asset.duration > 0;
+        const auto info = QJsonDocument::fromJson(reinterpret_cast<const char *>(text(statement, 4))).object();
+        const auto media = QJsonDocument::fromJson(info["media_info_json_str"].toString().toUtf8());
+        asset.format.clear();
+        for (const QJsonValue track : media["media"]["track"].toArray()) {
+            if (track["@type"].toString() != "Video") continue;
+            asset.format = track["Format"].toString().toUpper();
+            const QString codec = track["CodecID"].toString().toUpper();
+            if (codec == "AV01" || codec == "V_AV1" || asset.format == "AV01") asset.format = "AV1";
+            if (asset.format == "UNKNOWN") asset.format.clear();
+            break;
+        }
+        const auto relative = QDir::fromNativeSeparators(QString::fromUtf8(reinterpret_cast<const char *>(text(statement, 5))));
+        asset.source.clear();
+        if (!relative.isEmpty() && QDir::isRelativePath(relative) && !relative.contains(':') && !relative.split('/').contains(".."))
+            asset.source = QDir(library).filePath(relative);
+        ok = !asset.name.isEmpty();
     }
     if (statement) finalize(statement);
     close(db);
     return ok;
+}
+
+using Microsoft::WRL::ComPtr;
+
+class MediaRuntime
+{
+    HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+public:
+    const bool ready = (SUCCEEDED(apartment) || apartment == RPC_E_CHANGED_MODE) && SUCCEEDED(MFStartup(MF_VERSION));
+    ~MediaRuntime()
+    {
+        if (ready) MFShutdown();
+        if (SUCCEEDED(apartment)) CoUninitialize();
+    }
+};
+
+static bool isAv1(const QString &source)
+{
+    MediaRuntime runtime;
+    ComPtr<IMFSourceReader> reader;
+    ComPtr<IMFMediaType> type;
+    GUID codec{};
+    const auto path = QDir::toNativeSeparators(source).toStdWString();
+    return runtime.ready && SUCCEEDED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader)) &&
+           SUCCEEDED(reader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &type)) &&
+           SUCCEEDED(type->GetGUID(MF_MT_SUBTYPE, &codec)) && codec == MFVideoFormat_AV1;
+}
+
+class MediaNotify final : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IMFMediaEngineNotify>
+{
+public:
+    HRESULT STDMETHODCALLTYPE EventNotify(DWORD event, DWORD_PTR param, DWORD) override
+    {
+        if (event == MF_MEDIA_ENGINE_EVENT_NOTIFYSTABLESTATE) SetEvent(reinterpret_cast<HANDLE>(param));
+        return S_OK;
+    }
+};
+
+class Av1Player : public QWidget
+{
+    Q_OBJECT
+    MediaRuntime runtime;
+    ComPtr<IMFMediaEngine> engine;
+    ComPtr<IWICImagingFactory> imaging;
+    ComPtr<IWICBitmap> bitmap;
+    QTimer ticks;
+    QImage frame;
+    QPointer<QWidget> preview, canvas, controls;
+    QPointer<QObject> host;
+    int angle = 0;
+    int lastDuration = 0, lastState = 0;
+    bool restoreCanvasUpdates = false;
+
+    void syncCanvas()
+    {
+        if (!preview) return;
+        const bool detached = canvas && canvas->isVisible() && canvas->window() != preview->window();
+        QWidget *container = detached ? canvas->window() : preview.data();
+        if (container == canvas && !container->updatesEnabled()) {
+            container->setUpdatesEnabled(true); // 全屏时 MediaWidget 自身可能成为顶层窗口，默认禁止 Qt 重绘。
+            restoreCanvasUpdates = true;
+        }
+        if (parentWidget() != container) setParent(container);
+        if (restoreCanvasUpdates && canvas && container != canvas) {
+            canvas->setUpdatesEnabled(false);
+            restoreCanvasUpdates = false;
+        }
+        QRect bounds = container->rect();
+        if (controls && container->isAncestorOf(controls) && controls->isVisibleTo(container)) {
+            const int top = controls->mapTo(container, QPoint()).y();
+            if (top > bounds.height() / 2) bounds.setBottom(top - 1);
+        }
+        if (geometry() != bounds) setGeometry(bounds);
+        if (isHidden()) show();
+        if (container->childAt(bounds.center()) != this) raise();
+    }
+
+    void readFrame()
+    {
+        LONGLONG timestamp = 0;
+        if (engine->OnVideoStreamTick(&timestamp) != S_OK) return;
+        DWORD w = 0, h = 0;
+        if (FAILED(engine->GetNativeVideoSize(&w, &h)) || !w || !h || !width() || height() <= 0) return;
+        QSize target = this->size();
+        if (angle % 180) target.transpose();
+        const QSize size = QSize(int(w), int(h)).scaled(target, Qt::KeepAspectRatio);
+        if (size.isEmpty()) return;
+        if (frame.size() != size || !bitmap) {
+            bitmap.Reset();
+            frame = QImage(size, QImage::Format_RGB32);
+            if (frame.isNull() || FAILED(imaging->CreateBitmap(size.width(), size.height(), GUID_WICPixelFormat32bppBGRA,
+                                                               WICBitmapCacheOnLoad, &bitmap))) return;
+        }
+        RECT dest{0, 0, size.width(), size.height()};
+        MFVideoNormalizedRect src{0, 0, 1, 1};
+        MFARGB black{0, 0, 0, 255};
+        if (SUCCEEDED(engine->TransferVideoFrame(bitmap.Get(), &src, &dest, &black)) &&
+            SUCCEEDED(bitmap->CopyPixels(nullptr, frame.bytesPerLine(), UINT(frame.sizeInBytes()), frame.bits()))) update();
+    }
+
+public:
+    QPointer<QSlider> slider;
+    Av1Player(QWidget *video, QWidget *media, QObject *player, QWidget *bar, QSlider *timeline)
+        : QWidget(video), preview(video), canvas(media), controls(bar), host(player), slider(timeline)
+    {
+        setAttribute(Qt::WA_NativeWindow);
+        setAttribute(Qt::WA_OpaquePaintEvent);
+        setMouseTracking(true);
+        video->installEventFilter(this);
+        if (canvas) canvas->installEventFilter(this);
+    }
+    ~Av1Player() override
+    {
+        ticks.stop();
+        if (restoreCanvasUpdates && canvas) canvas->setUpdatesEnabled(false);
+        if (engine) engine->Shutdown();
+    }
+    bool start(const QString &path)
+    {
+        ComPtr<IMFMediaEngineClassFactory> factory;
+        ComPtr<IMFAttributes> options;
+        auto notify = Microsoft::WRL::Make<MediaNotify>();
+        if (!runtime.ready || !notify ||
+            FAILED(CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+            FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&imaging))) ||
+            FAILED(MFCreateAttributes(&options, 2)) ||
+            FAILED(options->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, notify.Get())) ||
+            FAILED(options->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM)) ||
+            FAILED(factory->CreateInstance(0, options.Get(), &engine))) return false;
+        const auto nativePath = QDir::toNativeSeparators(path).toStdWString();
+        BSTR source = SysAllocString(nativePath.c_str());
+        if (!source) return false;
+        const HRESULT result = engine->SetSource(source);
+        SysFreeString(source);
+        if (FAILED(result) || FAILED(engine->Play())) return false;
+        connect(&ticks, &QTimer::timeout, this, &Av1Player::readFrame);
+        ticks.setTimerType(Qt::PreciseTimer);
+        ticks.start(15);
+        if (controls) {
+            connect(controls, SIGNAL(signal_PlayPause()), this, SLOT(togglePlay()));
+            connect(controls, SIGNAL(signal_seekPlay(int)), this, SLOT(seek(int)));
+            connect(controls, SIGNAL(signal_setVolume(float)), this, SLOT(volume(float)));
+            connect(controls, SIGNAL(signal_setReplay(bool)), this, SLOT(loop(bool)));
+            connect(controls, SIGNAL(signal_speedChanged(float)), this, SLOT(speed(float)));
+            connect(controls, SIGNAL(signal_forward()), this, SLOT(frameForward()));
+            connect(controls, SIGNAL(signal_rewind()), this, SLOT(frameBackward()));
+        }
+        if (host) {
+            double level = 1;
+            bool muted = false;
+            QMetaObject::invokeMethod(host, "GetVolume", Qt::DirectConnection, Q_RETURN_ARG(double, level));
+            QMetaObject::invokeMethod(host, "GetMuted", Qt::DirectConnection, Q_RETURN_ARG(bool, muted));
+            volume(muted ? 0 : float(level));
+            QMetaObject::invokeMethod(host, "stop", Qt::DirectConnection);
+        }
+        syncCanvas();
+        return true;
+    }
+    Q_INVOKABLE qlonglong getPositionMs() const { return qRound64(engine->GetCurrentTime() * 1000); }
+    Q_INVOKABLE qlonglong getDurationMs() const
+    {
+        double seconds = engine->GetDuration();
+        return std::isfinite(seconds) ? qRound64(seconds * 1000) : 0;
+    }
+    bool failed() const
+    {
+        ComPtr<IMFMediaError> error;
+        return SUCCEEDED(engine->GetError(&error)) && error && error->GetErrorCode() != MF_MEDIA_ENGINE_ERR_NOERROR;
+    }
+    bool paused() const { return engine->IsPaused() || engine->IsEnded(); }
+    Q_INVOKABLE void pause() { engine->Pause(); }
+    Q_INVOKABLE void play() { engine->Play(); }
+    Q_INVOKABLE void setPosition(qlonglong ms) { engine->SetCurrentTime(ms / 1000.0); }
+    void step(bool forward)
+    {
+        if (!paused()) pause();
+        ComPtr<IMFMediaEngineEx> extended;
+        if (SUCCEEDED(engine.As(&extended))) extended->FrameStep(forward);
+    }
+    void rotate() { angle = (angle + 90) % 360; update(); }
+    void refreshControls()
+    {
+        syncCanvas();
+        if (!controls || !slider) return;
+        const auto duration = getDurationMs();
+        if (duration <= 0 || duration > INT_MAX) return;
+        if (lastDuration != duration || slider->maximum() != duration) {
+            lastDuration = int(duration);
+            QMetaObject::invokeMethod(controls, "slot_setVideoTotalTime", Qt::DirectConnection, Q_ARG(int, lastDuration));
+        }
+        if (!slider->isSliderDown())
+            QMetaObject::invokeMethod(controls, "slot_updatePlayPos", Qt::DirectConnection, Q_ARG(int, int(getPositionMs())));
+        const int state = paused() ? 2 : 1;
+        if (host && lastState != state) {
+            lastState = state;
+            QMetaObject::invokeMethod(host, "stateChanged", Qt::DirectConnection, Q_ARG(int, state));
+        }
+    }
+
+public slots:
+    void frameBackward() { step(false); }
+    void frameForward() { step(true); }
+    void seek(int ms) { setPosition(ms); }
+    void volume(float value) { engine->SetVolume(qBound(0.0, double(value), 1.0)); }
+    void speed(float value) { if (value > 0) engine->SetPlaybackRate(value); }
+    void loop(bool enabled) { engine->SetLoop(enabled); }
+    void togglePlay()
+    {
+        if (engine->IsEnded()) { setPosition(0); play(); }
+        else if (paused()) play();
+        else pause();
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (watched == preview || watched == canvas) {
+            const auto type = event->type();
+            if (type == QEvent::Resize || type == QEvent::Show || type == QEvent::ParentChange || type == QEvent::ZOrderChange)
+                QTimer::singleShot(0, this, &Av1Player::syncCanvas);
+        }
+        return false;
+    }
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton) togglePlay();
+    }
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.fillRect(rect(), Qt::black);
+        if (frame.isNull()) return;
+        QSize area = this->size();
+        painter.translate(area.width() / 2, area.height() / 2);
+        painter.rotate(angle);
+        if (angle % 180) area.transpose();
+        const QSize size = frame.size().scaled(area, Qt::KeepAspectRatio);
+        painter.drawImage(QRect(QPoint(-size.width()/2, -size.height()/2), size), frame);
+    }
+};
+
+static int playerState(QObject *player)
+{
+    if (auto *av1 = qobject_cast<Av1Player *>(player)) return av1->paused() ? 2 : 1;
+    int state = -1;
+    if (player) QMetaObject::invokeMethod(player, "GetPlayerState", Qt::DirectConnection, QGenericReturnArgument("SdkPlayer::State", &state));
+    return state;
 }
 
 class TimelineMarks : public QWidget
@@ -283,7 +551,9 @@ private:
         if (!target || (event->modifiers() & ~Qt::KeypadModifier)) return false;
         const int key = event->key();
         const bool fullscreen = key == Qt::Key_Return || key == Qt::Key_Enter;
-        if (!fullscreen && key != Qt::Key_D && key != Qt::Key_F) return false;
+        auto *av1 = qobject_cast<Av1Player *>(m_player.data());
+        const bool av1Key = av1 && key == Qt::Key_Space;
+        if (!av1Key && !fullscreen && key != Qt::Key_D && key != Qt::Key_F) return false;
         if (!canSeek() || editingText() || QApplication::activePopupWidget() || QApplication::activeModalWidget()) return false;
         auto *video = qobject_cast<QWidget *>(m_player->parent());
         if (!video || !video->isVisible()) return false;
@@ -295,10 +565,12 @@ private:
         }
         event->accept();
         if (event->type() != QEvent::KeyPress || m_pressed) return true;
-        if (fullscreen) {
+        if (av1Key) {
+            if (!event->isAutoRepeat()) av1->togglePlay();
+        } else if (fullscreen) {
             if (event->isAutoRepeat()) return true;
             QWidget *controls = m_slider;
-            while (controls->parentWidget() && controls->parentWidget() != video) controls = controls->parentWidget();
+            while (!controls->inherits("PreviewControlWidget") && controls->parentWidget() && controls->parentWidget() != video) controls = controls->parentWidget();
             auto *button = controls->findChild<QAbstractButton *>("PreviewControlWidget_full_screen_btn");
             if (!button) button = controls->findChild<QAbstractButton *>("PreviewControlWidget_exit_full_screen_btn");
             if (button) button->click();
@@ -448,23 +720,24 @@ public:
         connect(&m_timer, &QTimer::timeout, this, &BookmarkBridge::refresh);
         m_timer.start();
     }
-    ~BookmarkBridge() override { delete m_overlay; delete m_shortcut; delete m_rotateShortcut; }
+    ~BookmarkBridge() override { delete m_overlay; delete m_av1; delete m_shortcut; delete m_rotateShortcut; }
     QObject *fileData() const { return m_fileData; }
     void setFileData(QObject *data) { m_fileData = data; QTimer::singleShot(0, this, &BookmarkBridge::refresh); }
     bool ready() const { return m_ready; }
     QString positionText() const { return clockText(m_position); }
     qlonglong position() const { return m_position; }
-    qlonglong duration() const { return m_asset.duration; }
+    qlonglong duration() const { return m_av1 && !m_asset.duration ? m_av1->getDurationMs() : m_asset.duration; }
     QString fileId() const { return QString::number(m_id); }
     QString storePath() const { return m_library.isEmpty() ? QString() : m_library + "/.billfish-bookmarks.json"; }
     QVariantList marks() const { return m_marks; }
-    QString error() const { return m_error; }
+    QString error() const { return m_previewMessage.isEmpty() ? m_error : m_previewMessage; }
     Q_INVOKABLE int playbackState() const { return playerState(m_player); }
     Q_INVOKABLE void add(const QString &note)
     {
         refresh();
         if (!m_ready) return;
-        const qint64 time = qBound<qint64>(0, playerNumber(m_player, "getPositionMs"), m_asset.duration);
+        if (duration() <= 0) return;
+        const qint64 time = qBound<qint64>(0, playerNumber(m_player, "getPositionMs"), duration());
         mutate([&](QJsonArray &marks) {
             if (!timeAvailable(marks, time, {})) return false;
             marks.append(QJsonObject{{"id", QUuid::createUuid().toString(QUuid::WithoutBraces)}, {"timeMs", double(time)}, {"note", note.trimmed().left(1000)}});
@@ -526,7 +799,7 @@ private:
         const auto library = m_library;
         const auto file = m_id;
         refresh();
-        if (!m_fileData || !m_ready || m_id != file || m_library != library || time < 0 || time > m_asset.duration) return;
+        if (!m_fileData || !m_ready || m_id != file || m_library != library || time < 0 || time > duration()) return;
         mutate([&](QJsonArray &marks) {
             if (!timeAvailable(marks, time, id)) return false;
             for (int i = 0; i < marks.size(); ++i) {
@@ -572,7 +845,7 @@ private:
     bool sameAsset(const QJsonObject &video)
     {
         if (video.isEmpty()) return true;
-        const bool same = video["size"].toString() == m_asset.size && qint64(video["duration"].toDouble()) == m_asset.duration &&
+        const bool same = video["size"].toString() == m_asset.size && qint64(video["duration"].toDouble()) == duration() &&
                           (m_asset.md5.isEmpty() || video["md5"].toString().isEmpty() || video["md5"].toString() == m_asset.md5);
         if (!same) setError("视频内容已变化，原收藏暂不应用");
         return same;
@@ -583,20 +856,27 @@ private:
         for (const auto &value : array) {
             auto map = value.toObject().toVariantMap();
             const qint64 time = map.value("timeMs").toLongLong();
-            if (map.value("id").toString().isEmpty() || time < 0 || time > m_asset.duration) continue;
+            if (map.value("id").toString().isEmpty() || time < 0 || time > duration()) continue;
             map["timeText"] = clockText(time);
             marks << map;
         }
         std::sort(marks.begin(), marks.end(), [](const QVariant &a, const QVariant &b) { return a.toMap().value("timeMs").toLongLong() < b.toMap().value("timeMs").toLongLong(); });
         m_marks = marks;
-        if (m_overlay) m_overlay->setMarks(m_marks, m_asset.duration);
+        if (m_overlay) m_overlay->setMarks(m_marks, duration());
         emit marksChanged();
     }
     void mutate(const std::function<bool(QJsonArray &)> &change)
     {
-        if (m_id <= 0 || m_library.isEmpty() || !m_validAsset) return;
+        if (m_id <= 0 || m_library.isEmpty() || !m_validAsset || duration() <= 0) return;
         Asset current;
-        if (!readAsset(m_library, m_id, current) || current.size != m_asset.size || current.duration != m_asset.duration || current.md5 != m_asset.md5) { setError("素材已变化，请重新打开视频"); return; }
+        const bool found = readAsset(m_library, m_id, current);
+        const bool analyzed = m_av1 && !m_asset.duration && current.format == "AV1" &&
+                              current.source == m_asset.source && current.duration == duration();
+        if (!found || current.size != m_asset.size || current.md5 != m_asset.md5 ||
+            (current.duration != m_asset.duration && !analyzed)) {
+            setError("素材已变化，请重新打开视频");
+            return;
+        }
         QLockFile lock(storePath() + ".lock");
         if (!lock.tryLock(0)) { setError("收藏文件正忙，请稍后重试"); return; }
         QJsonObject document;
@@ -606,7 +886,7 @@ private:
         if (!sameAsset(video)) return;
         auto marks = video["marks"].toArray();
         if (!change(marks)) return;
-        video = QJsonObject{{"size", m_asset.size}, {"md5", m_asset.md5}, {"duration", double(m_asset.duration)}, {"marks", marks}};
+        video = QJsonObject{{"size", m_asset.size}, {"md5", m_asset.md5}, {"duration", double(duration())}, {"marks", marks}};
         videos[fileId()] = video;
         document["videos"] = videos;
         QSaveFile file(storePath());
@@ -615,9 +895,60 @@ private:
         setError({});
         updateMarks(marks);
     }
+    void resetPreview()
+    {
+        m_probe = {};
+        if (m_av1) delete m_overlay;
+        delete m_av1;
+        m_video.clear();
+        m_checked = false;
+        m_probePending = false;
+        if (!m_previewMessage.isEmpty()) { m_previewMessage.clear(); emit errorChanged(); }
+    }
+    void openAv1(QWidget *video, QObject *host)
+    {
+        if (video != m_video || (!video && m_checked) ||
+            (m_av1 && !m_av1->slider && video && video->inherits("PreviewVideoWidget") && video->findChild<QSlider *>("PreviewControlWidget_m_pVideoSlider")))
+            resetPreview();
+        m_video = video;
+        if (!video || !m_validAsset || m_checked) return;
+        if (m_asset.format.isEmpty()) {
+            if (m_asset.source.isEmpty()) return;
+            if (!m_probePending) {
+                m_probe = QtConcurrent::run(isAv1, m_asset.source);
+                m_probePending = true;
+                return;
+            }
+            if (!m_probe.isFinished()) return;
+            m_probePending = false;
+            m_asset.format = m_probe.result() ? "AV1" : "OTHER";
+            emit contextChanged();
+        }
+        if (m_asset.format != "AV1") return;
+        m_checked = true;
+        const QFileInfo file(m_asset.source);
+        if (!file.isFile() || file.size() != m_asset.size.toLongLong()) {
+            m_previewMessage = "无法定位 AV1 原片，请检查本地库路径";
+        } else {
+            auto *timeline = video->inherits("PreviewVideoWidget")
+                ? video->findChild<QSlider *>("PreviewControlWidget_m_pVideoSlider") : nullptr;
+            QWidget *bar = timeline;
+            while (bar && !bar->inherits("PreviewControlWidget")) bar = bar->parentWidget();
+            QWidget *canvas = nullptr;
+            for (auto *child : video->findChildren<QWidget *>()) {
+                if (child->inherits("MediaWidget") && video->inherits("PreviewVideoWidget")) { canvas = child; break; } // 原生全屏会同时移动画布和控制条。
+            }
+            m_av1 = new Av1Player(video, canvas, host, bar, timeline);
+            if (!m_av1->start(m_asset.source)) {
+                delete m_av1;
+                m_previewMessage = "无法启动 Windows 媒体引擎，请检查系统媒体组件";
+            }
+        }
+        emit errorChanged();
+    }
     void refresh()
     {
-        if (!m_fileData) return;
+        if (!m_fileData) { resetPreview(); return; }
         const qint64 id = selectedFileId(m_fileData);
         QSettings settings(qEnvironmentVariable("APPDATA") + "/Billfish/config/recent_lib.ini", QSettings::IniFormat);
         settings.setIniCodec("UTF-8");
@@ -625,20 +956,21 @@ private:
         const QString name = m_fileData->property("name").toString();
         const bool changedVideo = id != m_id || library != m_library || name != m_name;
         if (changedVideo) {
+            resetPreview();
             m_id = id; m_library = library; m_name = name;
             m_validAsset = id > 0 && readAsset(library, id, m_asset) && (name == m_asset.name || name == QFileInfo(m_asset.name).completeBaseName());
             setError(m_validAsset ? QString() : "无法确认当前本地视频");
             QJsonObject document;
-            if (m_validAsset && loadDocument(document)) {
+            if (m_validAsset && m_asset.duration > 0 && loadDocument(document)) {
                 const auto video = document["videos"].toObject()[fileId()].toObject();
                 if (sameAsset(video)) updateMarks(video["marks"].toArray());
                 else { updateMarks({}); m_validAsset = false; }
             } else updateMarks({});
             emit contextChanged();
         }
-        QObject *player = nullptr;
+        QObject *player = nullptr, *previewPlayer = nullptr;
         QSlider *slider = nullptr;
-        QWidget *details = nullptr;
+        QWidget *details = nullptr, *surface = nullptr;
         if (m_validAsset) for (QWidget *widget : QApplication::allWidgets()) {
             if (!widget->inherits("PreviewDetailsWidget") || !widget->isVisible() || previewFileId(widget) != m_id) continue;
             details = widget;
@@ -646,8 +978,10 @@ private:
                 if (QByteArray(candidate->metaObject()->className()) != "sdk_player::SdkPlayer") continue;
                 auto *video = qobject_cast<QWidget *>(candidate->parent());
                 if (!video || !video->inherits("PreviewVideoWidget") || !video->isVisible()) continue;
+                surface = video;
+                previewPlayer = candidate;
                 const qint64 duration = playerNumber(candidate, "getDurationMs");
-                if (qAbs(duration - m_asset.duration) > 250 || duration <= 0) continue;
+                if (m_asset.duration <= 0 || qAbs(duration - m_asset.duration) > 250 || duration <= 0) continue;
                 player = candidate;
                 slider = video->findChild<QSlider *>("PreviewControlWidget_m_pVideoSlider");
                 if (!slider && player == m_player && !changedVideo) slider = m_slider; // 全屏时宿主把控制条移到独立窗口。
@@ -655,10 +989,39 @@ private:
             }
             break;
         }
+        if (!surface && details) {
+            for (auto *widget : details->findChildren<QWidget *>()) {
+                if (widget->inherits("PreviewVideoWidget") && widget->isVisible()) { surface = widget; break; }
+            }
+        }
+        if (!surface && details && (!m_asset.duration || m_asset.format == "AV1")) surface = details;
+        openAv1(surface, previewPlayer);
+        if (m_av1 && m_av1->failed()) {
+            delete m_overlay;
+            delete m_av1;
+            m_previewMessage = "Windows 无法播放此原片，请检查 AV1 视频扩展及文件格式";
+            emit errorChanged();
+        }
+        if (m_av1) {
+            player = m_av1;
+            slider = m_av1->slider;
+            m_av1->refreshControls();
+        }
         const bool changedPlayer = m_player != player;
         m_player = player;
-        const bool ready = player && slider && (playerState(player) == 1 || playerState(player) == 2);
-        if (m_ready != ready) { m_ready = ready; emit contextChanged(); }
+        const bool ready = player && slider && (!m_av1 || m_av1->getDurationMs() > 0) && (playerState(player) == 1 || playerState(player) == 2);
+        if (m_ready != ready) {
+            m_ready = ready;
+            if (ready && m_av1 && !m_asset.duration) {
+                QJsonObject document;
+                if (loadDocument(document)) {
+                    const auto video = document["videos"].toObject()[fileId()].toObject();
+                    updateMarks(sameAsset(video) ? video["marks"].toArray() : QJsonArray{});
+                }
+            }
+            if (ready && m_av1 && m_overlay && !changedVideo && !changedPlayer) m_overlay->setMarks(m_marks, duration());
+            emit contextChanged();
+        }
         if (slider != m_slider || changedPlayer || changedVideo) {
             delete m_overlay; m_overlay = nullptr; m_slider = slider;
             if (slider) {
@@ -668,22 +1031,25 @@ private:
                 });
                 connect(m_overlay, &TimelineMarks::activated, this, &BookmarkBridge::seekMark);
                 connect(m_overlay, &TimelineMarks::moved, this, &BookmarkBridge::moveMark);
-                m_overlay->setMarks(m_marks, m_asset.duration);
+                m_overlay->setMarks(m_marks, duration());
             }
         }
-        if (m_rotateShortcut && (!details || m_rotateShortcut->parent() != details->window())) delete m_rotateShortcut;
+        QWidget *shortcutWindow = m_av1 ? m_av1->window() : (details ? details->window() : nullptr);
+        if (m_rotateShortcut && m_rotateShortcut->parent() != shortcutWindow) delete m_rotateShortcut;
         if (ready && !m_rotateShortcut) {
-            m_rotateShortcut = new QShortcut(QKeySequence("Alt+K"), details->window());
+            m_rotateShortcut = new QShortcut(QKeySequence("Alt+K"), shortcutWindow);
             m_rotateShortcut->setAutoRepeat(false);
             connect(m_rotateShortcut, &QShortcut::activated, this, [this] {
                 if (!m_fileData || editingText()) return;
                 refresh();
-                if (m_ready && !rotatePreview(m_player)) setError("无法旋转当前视频");
+                if (m_av1) m_av1->rotate();
+                else if (m_ready && !rotatePreview(m_player)) setError("无法旋转当前视频");
             });
         }
         if (m_rotateShortcut) m_rotateShortcut->setEnabled(ready);
-        if (details && !m_shortcut) {
-            m_shortcut = new QShortcut(QKeySequence("Ctrl+B"), details->window());
+        if (m_shortcut && m_shortcut->parent() != shortcutWindow) delete m_shortcut;
+        if (shortcutWindow && !m_shortcut) {
+            m_shortcut = new QShortcut(QKeySequence("Ctrl+B"), shortcutWindow);
             m_shortcut->setContext(Qt::WidgetWithChildrenShortcut);
             connect(m_shortcut, &QShortcut::activated, this, [this] {
                 if (!editingText()) add({});
@@ -698,6 +1064,11 @@ private:
     QPointer<TimelineMarks> m_overlay;
     QPointer<QShortcut> m_shortcut, m_rotateShortcut;
     QTimer m_timer;
+    QPointer<Av1Player> m_av1;
+    QPointer<QWidget> m_video;
+    QFuture<bool> m_probe;
+    bool m_checked = false, m_probePending = false;
+    QString m_previewMessage;
     qint64 m_id = 0, m_position = 0;
     QString m_library, m_name, m_error;
     Asset m_asset;
@@ -705,12 +1076,18 @@ private:
     bool m_ready = false, m_validAsset = false;
 };
 
+#include "av1import.h"
+
 class BookmarksPlugin : public QQmlExtensionPlugin
 {
     Q_OBJECT
     Q_PLUGIN_METADATA(IID QQmlExtensionInterface_iid)
 public:
-    void registerTypes(const char *uri) override { qmlRegisterType<BookmarkBridge>(uri, 1, 0, "BookmarkBridge"); }
+    void registerTypes(const char *uri) override
+    {
+        qmlRegisterType<BookmarkBridge>(uri, 1, 0, "BookmarkBridge");
+        if (hostCompatible()) QMetaObject::invokeMethod(this, [this] { startAv1Imports(this); }, Qt::QueuedConnection);
+    }
 };
 
 #include "bookmarks.moc"

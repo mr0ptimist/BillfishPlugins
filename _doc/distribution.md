@@ -14,9 +14,25 @@
 
 关闭 Billfish 后，执行 `pwsh -NoProfile -File .\restore.ps1` 回滚；自定义路径同样传 `-InstallPath`。不要删除解压目录中的 `_generate/bfright.original.dll` 和 `installed.json`，它们是在用户本机生成的备份与记录，不能用别人的替代。
 
+### AV1 直接播放
+
+插件使用 Windows Media Foundation 识别和播放 AV1 原片，无需另配播放器或命令行工具。在 PowerShell 运行 `Get-AppxPackage Microsoft.AV1VideoExtension` 可检查当前用户是否已安装扩展。若缺失，请在 Microsoft Store 搜索并安装 Microsoft 的“AV1 视频扩展”，完全退出并重启 Billfish 后再打开本地视频。系统还需支持原文件的封装格式和音轨，插件不会尝试转码。
+
+### AV1 导入补分析
+
+此功能直接写入本地库的 `.bf/billfish.db` 和 `.bf/.preview`，仅适配已验证的 Billfish 3.1.5.12 和数据库版本 41。请先备份库，避免在多人、同步或网络库中启用。仅靠卸载插件无法撤销已完成的补分析。已有正常分析结果不会被覆盖。
+
+如需启用，退出 Billfish 后在 `%APPDATA%/BillfishBookmarks/av1-import.json` 写入 UTF-8 JSON。将 `library` 设为本地库的规范绝对路径（使用正斜杠，不带末尾斜杠），将 `since` 设为启用时的 Unix 秒数。示例中的时间戳请换成 PowerShell 运行 `[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()` 得到的值，时间早于该值的素材会跳过。
+
+```json
+{"library":"D:/ExampleLibrary","since":1800000000}
+```
+
+启动后选中一个视频使右侧面板加载。每轮最多处理四条，每条每次启动最多尝试三次。删除配置文件并重启即可关闭。插件不替换内置导入器，因此可能先看到“分析失败”。若界面未刷新，请重新打开库。
+
 ## 开发者：自行编译
 
-需要 Windows x64、PowerShell 7.3+、MSVC C++ 工具链及 Windows SDK、Qt 5.15.2 MSVC x64 SDK（Core、Gui、Widgets、Qml、Quick、QuickWidgets）。已验证宿主运行时为 Qt 5.15.8；其他 SDK 组合未验收。
+需要 Windows x64、PowerShell 7.3+、MSVC C++ 工具链及 Windows SDK、Qt 5.15.2 MSVC x64 SDK（Core、Gui、Widgets、Qml、Quick、QuickWidgets、Concurrent）。已验证宿主运行时为 Qt 5.15.8；其他 SDK 组合未验收。
 
 ```powershell
 ./build.ps1 -Qt 'C:/Qt/5.15.2/msvc2019_64' -VcVars 'C:/你的VisualStudio安装目录/VC/Auxiliary/Build/vcvars64.bat'
