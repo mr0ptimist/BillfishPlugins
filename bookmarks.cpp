@@ -101,6 +101,13 @@ struct Asset {
     qint64 duration = 0;
 };
 
+static QString currentLibrary()
+{
+    QSettings settings(qEnvironmentVariable("APPDATA") + "/Billfish/config/recent_lib.ini", QSettings::IniFormat);
+    settings.setIniCodec("UTF-8");
+    return QDir::cleanPath(QDir::fromNativeSeparators(settings.value("LoadDefaultLibType/LastLoadLibPath").toString()));
+}
+
 static bool readAsset(const QString &library, qint64 id, Asset &asset)
 {
     QLibrary sqlite(QCoreApplication::applicationDirPath() + "/sqlite3.dll");
@@ -1016,9 +1023,7 @@ private:
     {
         if (!m_fileData) { resetPreview(); return; }
         const qint64 id = selectedFileId(m_fileData);
-        QSettings settings(qEnvironmentVariable("APPDATA") + "/Billfish/config/recent_lib.ini", QSettings::IniFormat);
-        settings.setIniCodec("UTF-8");
-        const QString library = QDir::cleanPath(QDir::fromNativeSeparators(settings.value("LoadDefaultLibType/LastLoadLibPath").toString()));
+        const QString library = currentLibrary();
         const QString name = m_fileData->property("name").toString();
         const bool changedVideo = id != m_id || library != m_library || name != m_name;
         if (changedVideo) {
@@ -1140,6 +1145,20 @@ private:
     Asset m_asset;
     QVariantList m_marks;
     bool m_ready = false, m_validAsset = false;
+};
+
+class IFileInfo;
+
+class Av1Refresh : public QObject
+{
+    Q_OBJECT
+public:
+    using QObject::QObject;
+    QPointer<QObject> table;
+    QHash<qint64, QByteArray> pending;
+    QString library;
+public slots:
+    void filesModified(const QVector<QSharedPointer<const IFileInfo>> &files);
 };
 
 #include "av1import.h"
